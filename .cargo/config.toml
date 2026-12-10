@@ -1,0 +1,6 @@
+# Android 15+ / Google Play 要求 so 按 16KB 页对齐（NDK r27 默认仍是 4KB，r28+ 默认 16KB）。
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+[target.x86_64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
