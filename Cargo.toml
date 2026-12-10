@@ -30,7 +30,7 @@ jni = "0.21"
 parking_lot = "0.12"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-wasmtime = "51"
+wasmi = "0.42.1"
 
 [profile.release]
 opt-level = 2

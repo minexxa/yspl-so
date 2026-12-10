@@ -15,7 +15,7 @@
 ```
 src/api.rs          进程内网关：原 server.rs 的全部路由，改为 Gateway::request(url, range)
 src/jni_api.rs      JNI 入口 + C ABI（include/yspl.h）
-src/web_engine.rs   内嵌 WASM 引擎：去掉 HTTP 服务，改为函数调用
+src/web_engine.rs   内嵌 WASM 引擎（wasmi）：去掉 HTTP 服务，改为函数调用
 android/yspl/       Kotlin 封装：Yspl / YsplResponse / YsplDataSource(Media3) + consumer-rules.pro
 scripts/build-android.sh   一键构建 arm64-v8a / x86_64 的 libyspl.so
 .github/workflows/android.yml   CI：测试 + 构建 so 并上传
@@ -33,9 +33,10 @@ scripts/build-android.sh                 # 输出到 android/yspl/src/main/jniLi
 不想本地装 NDK：把仓库推到 GitHub，跑 `Android so` 工作流，下载 artifact `yspl-android-so`
 （里面是 `jniLibs/` 目录和 `yspl.h`）。
 
-> **不支持 armeabi-v7a（32 位 ARM）**：内嵌引擎用的 wasmtime/Cranelift 没有 32 位 ARM 后端。
-> 现在基本所有手机都是 arm64，所以只出 `arm64-v8a`（真机）和 `x86_64`（模拟器）。
-> 如果必须兼容 32 位机，需要另改 wasmtime 为 Pulley 解释器，或关闭内嵌引擎（`no_engine`）后去掉 wasmtime 依赖。
+> 默认只出 `arm64-v8a`（真机）和 `x86_64`（模拟器）。内嵌引擎已从 wasmtime 换成 **wasmi**
+> （纯 Rust 解释器），不再有“不支持 32 位 ARM”的限制；需要时用
+> `YSPL_ABIS="arm64-v8a armeabi-v7a x86_64" scripts/build-android.sh`
+> （armeabi-v7a 尚未实测，需先 `rustup target add armv7-linux-androideabi`）。
 
 ## 集成到 App
 
@@ -101,7 +102,8 @@ JNI 符号固定为 `Java_com_yspl_Yspl_*`，响应类为 `com/yspl/YsplResponse
   时移回看仍走主链路（JCE 签名 URL）。
 - 内嵌引擎：原先“主服务 → 回环 HTTP → 引擎端口 → 上游”变为进程内直接调用，
   分片仍使用 Web 端 UA / Referer 请求。
-- wasmtime 改为不依赖信号做 trap 检测、不预留大块虚拟地址（避免与 ART 的 SIGSEGV 处理冲突）。
+- WASM 运行时由 wasmtime 换成 wasmi（解释器：无 JIT、不抢 SIGSEGV 信号、不预留大块虚拟地址、体积小得多）。
+  对 keygen / ticket 的输出与原 wasmtime 实现逐字节一致（`tests/golden_wasm.txt` 黄金文件校验）。
 - 数据目录必须由调用方提供（Android 上没有“可执行文件所在目录”可写）。
 
 ## 测试

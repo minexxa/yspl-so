@@ -5,7 +5,7 @@
 //! www.yangshipin.cn / player-api.yangshipin.cn / h5access.yangshipin.cn 取流。
 //!
 //! 本模块把 JS 胶水逻辑全部重写为 Rust：
-//! - WASM 二进制经 include_bytes! 内嵌进二进制文件，运行时由 wasmtime 加载；
+//! - WASM 二进制经 include_bytes! 内嵌进二进制文件，运行时由 wasmi（纯 Rust 解释器，无 JIT、无信号处理）加载；
 //! - 原版的 HTTP 路由（/segment、/live/{slug}.m3u8 …）已全部取消：
 //!   取流直接以函数调用 [`resolve_channel_live`]，分片经 [`fetch_segment`] 取回，
 //!   整个引擎不再监听任何端口；
@@ -21,7 +21,7 @@ use rand::Rng;
 use serde_json::Value;
 use url::form_urlencoded;
 
-use wasmtime::AsContextMut;
+use wasmi::AsContextMut;
 
 use crate::state::AppState;
 
@@ -33,25 +33,18 @@ static KEYGEN_WASM: &[u8] = include_bytes!("../wasm/keygen.wasm");
 static TICKET_WASM: &[u8] = include_bytes!("../wasm/ticket.wasm");
 
 struct EngineCtx {
-    engine: wasmtime::Engine,
-    keygen: wasmtime::Module,
-    ticket: wasmtime::Module,
+    engine: wasmi::Engine,
+    keygen: wasmi::Module,
+    ticket: wasmi::Module,
 }
 
 static ENGINE_CTX: OnceLock<EngineCtx> = OnceLock::new();
 
 fn engine_ctx() -> &'static EngineCtx {
     ENGINE_CTX.get_or_init(|| {
-        // Android：ART 自己依赖 SIGSEGV 做空指针/栈溢出检测，wasmtime 默认也会抢占该信号来
-        // 捕获 wasm trap。这里改为显式检查（不依赖信号、不预留 4GiB 虚拟地址），
-        // 对这两个小型签名模块性能影响可忽略，换来与 ART 共存的稳定性。
-        let mut cfg = wasmtime::Config::new();
-        cfg.signals_based_traps(false);
-        cfg.memory_reservation(0);
-        cfg.memory_guard_size(0);
-        let engine = wasmtime::Engine::new(&cfg).expect("wasmtime engine 创建失败");
-        let keygen = wasmtime::Module::new(&engine, KEYGEN_WASM).expect("keygen wasm 编译失败");
-        let ticket = wasmtime::Module::new(&engine, TICKET_WASM).expect("ticket wasm 编译失败");
+        let engine = wasmi::Engine::default();
+        let keygen = wasmi::Module::new(&engine, KEYGEN_WASM).expect("keygen wasm 编译失败");
+        let ticket = wasmi::Module::new(&engine, TICKET_WASM).expect("ticket wasm 编译失败");
         EngineCtx { engine, keygen, ticket }
     })
 }
@@ -106,21 +99,21 @@ impl KeygenHeap {
 }
 
 pub struct Keygen {
-    store: wasmtime::Store<KeygenHeap>,
-    memory: wasmtime::Memory,
-    get_token_rnd: wasmtime::Func,
-    get_signature: wasmtime::Func,
-    free: wasmtime::Func,
-    add_to_stack_pointer: wasmtime::Func,
+    store: wasmi::Store<KeygenHeap>,
+    memory: wasmi::Memory,
+    get_token_rnd: wasmi::Func,
+    get_signature: wasmi::Func,
+    free: wasmi::Func,
+    add_to_stack_pointer: wasmi::Func,
 }
 
 impl Keygen {
     /// 对齐 JS runKeygen：每次调用新建一个 wasm 实例。
     pub fn new(state: &KeygenState) -> Result<Self, String> {
         let ctx = engine_ctx();
-        let mut store = wasmtime::Store::new(&ctx.engine, KeygenHeap::new());
+        let mut store = wasmi::Store::new(&ctx.engine, KeygenHeap::new());
 
-        let mut linker = wasmtime::Linker::<KeygenHeap>::new(&ctx.engine);
+        let mut linker = wasmi::Linker::<KeygenHeap>::new(&ctx.engine);
 
         // __wbg_get_9c1840f7ecd81363(ptr, len) -> idx
         let values = state.values();
@@ -128,7 +121,7 @@ impl Keygen {
             .func_wrap(
                 "wbg",
                 "__wbg_get_9c1840f7ecd81363",
-                move |mut caller: wasmtime::Caller<'_, KeygenHeap>, ptr: i32, len: i32| -> i32 {
+                move |mut caller: wasmi::Caller<'_, KeygenHeap>, ptr: i32, len: i32| -> i32 {
                     let memory = caller
                         .get_export("memory")
                         .and_then(|e| e.into_memory())
@@ -149,7 +142,7 @@ impl Keygen {
             .func_wrap(
                 "wbg",
                 "__wbindgen_string_get",
-                |mut caller: wasmtime::Caller<'_, KeygenHeap>, out_ptr: i32, obj_idx: i32| {
+                |mut caller: wasmi::Caller<'_, KeygenHeap>, out_ptr: i32, obj_idx: i32| {
                     let memory = caller
                         .get_export("memory")
                         .and_then(|e| e.into_memory())
@@ -164,9 +157,9 @@ impl Keygen {
                             .get_export("__wbindgen_malloc")
                             .and_then(|e| e.into_func())
                             .expect("keygen malloc export");
-                        let mut ret = [wasmtime::Val::I32(0)];
+                        let mut ret = [wasmi::Val::I32(0)];
                         malloc
-                            .call(&mut caller, &[wasmtime::Val::I32(len), wasmtime::Val::I32(1)], &mut ret)
+                            .call(&mut caller, &[wasmi::Val::I32(len), wasmi::Val::I32(1)], &mut ret)
                             .expect("malloc call");
                         ptr = ret[0].i32().unwrap_or(0);
                         if len > 0 {
@@ -185,7 +178,7 @@ impl Keygen {
             .func_wrap(
                 "wbg",
                 "__wbindgen_object_drop_ref",
-                |mut caller: wasmtime::Caller<'_, KeygenHeap>, idx: i32| {
+                |mut caller: wasmi::Caller<'_, KeygenHeap>, idx: i32| {
                     if idx >= 132 {
                         let heap = caller.data_mut();
                         if (idx as usize) < heap.slots.len() {
@@ -198,9 +191,10 @@ impl Keygen {
 
         let instance = linker
             .instantiate(&mut store, &ctx.keygen)
+            .and_then(|pre| pre.start(&mut store))
             .map_err(|e| e.to_string())?;
 
-        let mut get = |name: &str| -> Result<wasmtime::Func, String> {
+        let mut get = |name: &str| -> Result<wasmi::Func, String> {
             instance
                 .get_export(&mut store, name)
                 .and_then(|e| e.into_func())
@@ -229,16 +223,16 @@ impl Keygen {
     }
 
     /// 对齐 JS callStringExport：经栈指针返回区读取字符串。
-    fn call_string_export(&mut self, f: &wasmtime::Func) -> Result<String, String> {
-        let mut ret = [wasmtime::Val::I32(0)];
+    fn call_string_export(&mut self, f: &wasmi::Func) -> Result<String, String> {
+        let mut ret = [wasmi::Val::I32(0)];
         self.add_to_stack_pointer
-            .call(&mut self.store, &[wasmtime::Val::I32(-16)], &mut ret)
+            .call(&mut self.store, &[wasmi::Val::I32(-16)], &mut ret)
             .map_err(|e| e.to_string())?;
         let ret_ptr = ret[0].i32().unwrap_or(0) as usize;
 
         let n_results = f.ty(&self.store).results().len();
-        let mut results: Vec<wasmtime::Val> = (0..n_results).map(|_| wasmtime::Val::I32(0)).collect();
-        f.call(&mut self.store, &[wasmtime::Val::I32(ret_ptr as i32)], &mut results)
+        let mut results: Vec<wasmi::Val> = (0..n_results).map(|_| wasmi::Val::I32(0)).collect();
+        f.call(&mut self.store, &[wasmi::Val::I32(ret_ptr as i32)], &mut results)
             .map_err(|e| e.to_string())?;
 
         let mut hdr = [0u8; 8];
@@ -249,7 +243,7 @@ impl Keygen {
         let len = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
 
         self.add_to_stack_pointer
-            .call(&mut self.store, &[wasmtime::Val::I32(16)], &mut [wasmtime::Val::I32(0)])
+            .call(&mut self.store, &[wasmi::Val::I32(16)], &mut [wasmi::Val::I32(0)])
             .map_err(|e| e.to_string())?;
 
         let s = if ptr > 0 && len >= 0 {
@@ -266,7 +260,7 @@ impl Keygen {
             self.free
                 .call(
                     &mut self.store,
-                    &[wasmtime::Val::I32(ptr), wasmtime::Val::I32(len), wasmtime::Val::I32(1)],
+                    &[wasmi::Val::I32(ptr), wasmi::Val::I32(len), wasmi::Val::I32(1)],
                     &mut [],
                 )
                 .map_err(|e| e.to_string())?;
@@ -290,16 +284,23 @@ impl Keygen {
 // ---------------------------------------------------------------------------
 
 struct TicketEnv {
-    memory: Option<wasmtime::Memory>,
+    memory: Option<wasmi::Memory>,
 }
 
 impl TicketEnv {
-    fn memory(&self) -> wasmtime::Memory {
+    fn memory(&self) -> wasmi::Memory {
         self.memory.expect("ticket memory 已初始化")
     }
 }
 
 fn now_ms() -> u128 {
+    #[cfg(test)]
+    {
+        let f = tests::FIXED_NOW_MS.load(std::sync::atomic::Ordering::SeqCst);
+        if f != 0 {
+            return f as u128;
+        }
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -309,31 +310,30 @@ fn now_ms() -> u128 {
 /// 对齐 JS buildTicket。
 pub fn build_ticket(pid: &str, auth_ts: &str, cnlid: &str, guid: &str) -> Result<String, String> {
     let ctx = engine_ctx();
-    let mut store = wasmtime::Store::new(&ctx.engine, TicketEnv { memory: None });
-    let memory = wasmtime::Memory::new(
+    let mut store = wasmi::Store::new(&ctx.engine, TicketEnv { memory: None });
+    let memory = wasmi::Memory::new(
         store.as_context_mut(),
-        wasmtime::MemoryType::new(256, Some(256)).map_err(|e| e.to_string())?,
+        wasmi::MemoryType::new(256, Some(256)).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
     store.data_mut().memory = Some(memory);
 
-    let table = wasmtime::Table::new(
+    let table = wasmi::Table::new(
         store.as_context_mut(),
-        wasmtime::TableType::new(wasmtime::RefType::FUNCREF, 743, Some(743))
-            .map_err(|e| e.to_string())?,
-        wasmtime::Ref::Func(None),
+        wasmi::TableType::new(wasmi::core::ValType::FuncRef, 743, Some(743)),
+        wasmi::Val::default(wasmi::core::ValType::FuncRef),
     )
     .map_err(|e| e.to_string())?;
 
-    let mut linker = wasmtime::Linker::<TicketEnv>::new(&ctx.engine);
-    linker.define(&mut store, "a", "a", memory).map_err(|e| e.to_string())?;
-    linker.define(&mut store, "a", "b", table).map_err(|e| e.to_string())?;
+    let mut linker = wasmi::Linker::<TicketEnv>::new(&ctx.engine);
+    linker.define("a", "a", memory).map_err(|e| e.to_string())?;
+    linker.define("a", "b", table).map_err(|e| e.to_string())?;
 
     // a.c: (i32,i32,i32)->i32  => 0
     linker.func_wrap("a", "c", |_a: i32, _b: i32, _c: i32| 0i32).map_err(|e| e.to_string())?;
     // a.d: (ptr)->i32  写入当前秒级时间戳
     linker
-        .func_wrap("a", "d", |mut caller: wasmtime::Caller<'_, TicketEnv>, ptr: i32| -> i32 {
+        .func_wrap("a", "d", |mut caller: wasmi::Caller<'_, TicketEnv>, ptr: i32| -> i32 {
             let now = (now_ms() / 1000) as i32;
             if ptr != 0 {
                 let _ = caller.data().memory().write(&mut caller, ptr as usize, &now.to_le_bytes());
@@ -350,7 +350,7 @@ pub fn build_ticket(pid: &str, auth_ts: &str, cnlid: &str, guid: &str) -> Result
     linker.func_wrap("a", "h", || 0i32).map_err(|e| e.to_string())?;
     // a.i: (i32,i32)->i32  JS: (ptr) 写入 s / us（第二参数未使用）
     linker
-        .func_wrap("a", "i", |mut caller: wasmtime::Caller<'_, TicketEnv>, ptr: i32, _prec: i32| -> i32 {
+        .func_wrap("a", "i", |mut caller: wasmi::Caller<'_, TicketEnv>, ptr: i32, _prec: i32| -> i32 {
             let now = now_ms();
             let s = (now / 1000) as u32 as i32;
             let us = ((now % 1000) * 1000) as u32 as i32;
@@ -362,7 +362,7 @@ pub fn build_ticket(pid: &str, auth_ts: &str, cnlid: &str, guid: &str) -> Result
         .map_err(|e| e.to_string())?;
     // a.j: (clk, tp)->i32  写入 s / ns
     linker
-        .func_wrap("a", "j", |mut caller: wasmtime::Caller<'_, TicketEnv>, _clk: i32, tp: i32| -> i32 {
+        .func_wrap("a", "j", |mut caller: wasmi::Caller<'_, TicketEnv>, _clk: i32, tp: i32| -> i32 {
             let now = now_ms();
             let s = (now / 1000) as u32 as i32;
             let ns = ((now % 1000) * 1_000_000) as u32 as i32;
@@ -393,7 +393,7 @@ pub fn build_ticket(pid: &str, auth_ts: &str, cnlid: &str, guid: &str) -> Result
         .func_wrap(
             "a",
             "s",
-            |mut caller: wasmtime::Caller<'_, TicketEnv>,
+            |mut caller: wasmi::Caller<'_, TicketEnv>,
              _fd: i32,
              _low: i32,
              _high: i32,
@@ -412,7 +412,7 @@ pub fn build_ticket(pid: &str, auth_ts: &str, cnlid: &str, guid: &str) -> Result
         .func_wrap(
             "a",
             "t",
-            |mut caller: wasmtime::Caller<'_, TicketEnv>, dst: i32, src: i32, len: i32| -> i32 {
+            |mut caller: wasmi::Caller<'_, TicketEnv>, dst: i32, src: i32, len: i32| -> i32 {
                 let m = caller.data().memory();
                 let (d, s, l) = (dst as usize, src as usize, len.max(0) as usize);
                 let buf = m.data(&caller).get(s..s + l).map(|x| x.to_vec());
@@ -430,7 +430,7 @@ pub fn build_ticket(pid: &str, auth_ts: &str, cnlid: &str, guid: &str) -> Result
         .func_wrap(
             "a",
             "v",
-            |mut caller: wasmtime::Caller<'_, TicketEnv>, _fd: i32, pbuf: i32| -> i32 {
+            |mut caller: wasmi::Caller<'_, TicketEnv>, _fd: i32, pbuf: i32| -> i32 {
                 let _ = caller.data().memory().write(&mut caller, pbuf as usize, &[4u8]);
                 0
             },
@@ -442,7 +442,7 @@ pub fn build_ticket(pid: &str, auth_ts: &str, cnlid: &str, guid: &str) -> Result
         .func_wrap(
             "a",
             "x",
-            |mut caller: wasmtime::Caller<'_, TicketEnv>, cnt: i32, sz: i32| -> i32 {
+            |mut caller: wasmi::Caller<'_, TicketEnv>, cnt: i32, sz: i32| -> i32 {
                 let m = caller.data().memory();
                 let _ = m.write(&mut caller, cnt as usize, &0i32.to_le_bytes());
                 let _ = m.write(&mut caller, sz as usize, &0i32.to_le_bytes());
@@ -482,6 +482,7 @@ pub fn build_ticket(pid: &str, auth_ts: &str, cnlid: &str, guid: &str) -> Result
 
     let instance = linker
         .instantiate(&mut store, &ctx.ticket)
+        .and_then(|pre| pre.start(&mut store))
         .map_err(|e| e.to_string())?;
 
     let init = instance
@@ -1013,6 +1014,58 @@ pub fn prewarm() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 非 0 时 `now_ms()` 返回该值，用于让 ticket 输出可复现（仅测试）。
+    pub(super) static FIXED_NOW_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// 黄金输出：一组固定输入下 keygen / ticket 的全部输出，与 `tests/golden_wasm.txt` 逐字节比对。
+    /// 该文件由原 wasmtime 实现生成；换 WASM 运行时（现为 wasmi）必须与之完全一致。
+    /// 设置 YSPL_GOLDEN_OUT=路径 可改为把当前输出写到文件（用于重新生成）。
+    #[test]
+    fn golden_wasm_outputs() {
+        FIXED_NOW_MS.store(1_733_808_000_123, std::sync::atomic::Ordering::SeqCst);
+        let mut out = String::new();
+        for (i, (guid, token, input, ts)) in [
+            ("testguid123456", "", "", "1733808000000"),
+            ("testguid123456", "faketoken", "abcd1234-testguid123456-1-999999abcdefghij1733808000000", "1733808000000"),
+            ("mg3c3b04ba-xyz", "tok-中文-\u{1F600}", "in|put/with+chars==", "1700000000999"),
+            ("", "t", "", "0"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let st = KeygenState {
+                guid: guid.to_string(),
+                yspappid: "519748109".into(),
+                version: "v1".into(),
+                host: "www.yangshipin.cn".into(),
+                protocol: "https:".into(),
+                token: token.to_string(),
+                input: input.to_string(),
+                ts: ts.to_string(),
+            };
+            let mut kg = Keygen::new(&st).unwrap();
+            out.push_str(&format!("keygen{i}.rnd={}\n", kg.get_rnd().unwrap()));
+            out.push_str(&format!("keygen{i}.sign={}\n", kg.get_sign().unwrap()));
+            // 同一实例重复调用（验证 free / 栈指针处理）
+            out.push_str(&format!("keygen{i}.sign2={}\n", kg.get_sign().unwrap()));
+        }
+        for (i, (pid, ats, cnl, guid)) in [
+            ("600001859", "1733808000", "2024078201", "testguid123456"),
+            ("600001859", "1733808000", "2024078201", ""),
+            ("1", "2", "3", "mg3c3b04ba-xyz"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            out.push_str(&format!("ticket{i}={}\n", build_ticket(pid, ats, cnl, guid).unwrap()));
+        }
+        out.push_str(&format!("ckey={}\n", build_ckey("2024078201", 1733808000, "testguid123456").unwrap()));
+        if let Ok(path) = std::env::var("YSPL_GOLDEN_OUT") {
+            std::fs::write(path, &out).unwrap();
+        }
+        assert_eq!(out, include_str!("../tests/golden_wasm.txt"));
+    }
 
     #[test]
     fn test_js_string_hash() {
